@@ -11,11 +11,12 @@
     - TC: Traditional Chinese
     - SC: Simplified Chinese
     - JP: Japanese
+    - KR: Korean
 
   The Sans package contains both Sans and Mono. By default this script installs:
-    - Noto Sans CJK TC / SC / JP
-    - Noto Sans Mono CJK TC / SC / JP
-    - Noto Serif CJK TC / SC / JP
+    - Noto Sans CJK TC / SC / JP / KR
+    - Noto Sans Mono CJK TC / SC / JP / KR
+    - Noto Serif CJK TC / SC / JP / KR
 
   After installing, the script verifies that every font file has a registry entry
   (re-registering any that are missing) and reports which families Windows can see.
@@ -73,7 +74,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$TargetRegions = @('TC','SC','JP')
+$TargetRegions = @('TC','SC','JP','KR')
 # A real package is hundreds of MB; anything smaller is a failed/partial download.
 $MinZipBytes = 10MB
 
@@ -178,7 +179,11 @@ function Get-FontTarget {
 
 function Set-FontRegistryValue {
     param([Parameter(Mandatory=$true)]$Target)
-    New-Item -Path $Target.RegPath -Force | Out-Null
+    # Never use 'New-Item -Force' on an existing registry key: it recreates the key and
+    # deletes every value in it, so each font would erase the ones registered before it.
+    if (-not (Test-Path -LiteralPath $Target.RegPath)) {
+        New-Item -Path $Target.RegPath | Out-Null
+    }
     New-ItemProperty -Path $Target.RegPath -Name $Target.ValueName -Value $Target.RegValue -PropertyType String -Force | Out-Null
 }
 
@@ -360,6 +365,7 @@ Send-FontChangeBroadcast
 # Report which families Windows can actually see.
 try {
     Add-Type -AssemblyName PresentationCore
+    Start-Sleep -Seconds 5   # give Windows a moment to pick up the new fonts
     $visible = @([Windows.Media.Fonts]::SystemFontFamilies | Where-Object { $_.Source -like '*CJK*' } | ForEach-Object { $_.Source })
     Write-Host "[INFO] CJK font families visible to Windows: $($visible.Count)"
     $visible | ForEach-Object { Write-Host "       $_" }
