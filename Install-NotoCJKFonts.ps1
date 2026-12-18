@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Download and install Noto CJK fonts for Windows, then use the included Advanced Font Settings JSON.
 
@@ -16,6 +16,9 @@
     - Noto Sans CJK TC / SC / JP
     - Noto Sans Mono CJK TC / SC / JP
     - Noto Serif CJK TC / SC / JP
+
+  After installing, the script verifies that every font file has a registry entry
+  (re-registering any that are missing) and reports which families Windows can see.
 
 .PARAMETER InstallScope
   CurrentUser: install fonts under %LOCALAPPDATA%\Microsoft\Windows\Fonts and HKCU registry. No admin required.
@@ -65,9 +68,14 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 renders Invoke-WebRequest's progress bar so slowly that
+# large downloads can appear to hang. Disable it.
+$ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $TargetRegions = @('TC','SC','JP')
+# A real package is hundreds of MB; anything smaller is a failed/partial download.
+$MinZipBytes = 10MB
 
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -82,16 +90,32 @@ function Invoke-DownloadFile {
     )
 
     if (Test-Path -LiteralPath $OutputPath) {
-        Write-Host "[SKIP] Already downloaded: $OutputPath"
-        return
+        if ((Get-Item -LiteralPath $OutputPath).Length -ge $MinZipBytes) {
+            Write-Host "[SKIP] Already downloaded: $OutputPath"
+            return
+        }
+        Write-Host "[WARN] Incomplete file found, downloading again: $OutputPath"
+        Remove-Item -LiteralPath $OutputPath -Force
     }
 
     Write-Host "[DOWNLOAD] $Url"
-    Invoke-WebRequest `
-        -Uri $Url `
-        -OutFile $OutputPath `
-        -UseBasicParsing `
-        -Headers @{ 'User-Agent' = 'PowerShell-Noto-CJK-Installer' }
+    try {
+        Invoke-WebRequest `
+            -Uri $Url `
+            -OutFile $OutputPath `
+            -UseBasicParsing `
+            -Headers @{ 'User-Agent' = 'PowerShell-Noto-CJK-Installer' }
+    }
+    catch {
+        # Do not leave a partial file behind that a later run would mistake for a finished download.
+        if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+
+    if ((Get-Item -LiteralPath $OutputPath).Length -lt $MinZipBytes) {
+        Remove-Item -LiteralPath $OutputPath -Force
+        throw "Downloaded file is too small, treating it as failed: $Url"
+    }
 }
 
 function Expand-ZipFile {
@@ -121,44 +145,89 @@ function Get-FontRegistrySuffix {
     }
 }
 
+function Get-FontTarget {
+    param(
+        [Parameter(Mandatory=$true)][string]$FileName,
+        [Parameter(Mandatory=$true)][string]$Scope
+    )
+
+    $baseName = [IO.Path]::GetFileNameWithoutExtension($FileName)
+    $suffix = Get-FontRegistrySuffix -Extension ([IO.Path]::GetExtension($FileName))
+
+    if ($Scope -eq 'AllUsers') {
+        $fontDir = Join-Path $env:WINDIR 'Fonts'
+        $regPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+        $destPath = Join-Path $fontDir $FileName
+        $regValue = $FileName
+    }
+    else {
+        $fontDir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
+        $regPath = 'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+        $destPath = Join-Path $fontDir $FileName
+        $regValue = $destPath
+    }
+
+    [pscustomobject]@{
+        FontDir   = $fontDir
+        RegPath   = $regPath
+        DestPath  = $destPath
+        ValueName = "$baseName ($suffix)"
+        RegValue  = $regValue
+    }
+}
+
+function Set-FontRegistryValue {
+    param([Parameter(Mandatory=$true)]$Target)
+    New-Item -Path $Target.RegPath -Force | Out-Null
+    New-ItemProperty -Path $Target.RegPath -Name $Target.ValueName -Value $Target.RegValue -PropertyType String -Force | Out-Null
+}
+
 function Install-FontFile {
     param(
         [Parameter(Mandatory=$true)][System.IO.FileInfo]$FontFile,
         [Parameter(Mandatory=$true)][string]$Scope
     )
 
-    $suffix = Get-FontRegistrySuffix -Extension $FontFile.Extension
-    $valueName = "$($FontFile.BaseName) ($suffix)"
+    $t = Get-FontTarget -FileName $FontFile.Name -Scope $Scope
+    New-Item -ItemType Directory -Path $t.FontDir -Force | Out-Null
 
-    if ($Scope -eq 'AllUsers') {
-        $fontDir = Join-Path $env:WINDIR 'Fonts'
-        $regPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
-        $destPath = Join-Path $fontDir $FontFile.Name
-        $regValue = $FontFile.Name
+    # Compare size, not just existence, so a truncated earlier copy gets replaced.
+    $needsCopy = $true
+    if (Test-Path -LiteralPath $t.DestPath) {
+        if ((Get-Item -LiteralPath $t.DestPath).Length -eq $FontFile.Length) { $needsCopy = $false }
+    }
+
+    if ($needsCopy) {
+        Write-Host "[INSTALL] $($FontFile.Name)"
+        Copy-Item -LiteralPath $FontFile.FullName -Destination $t.DestPath -Force
     }
     else {
-        $fontDir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
-        $regPath = 'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
-        $destPath = Join-Path $fontDir $FontFile.Name
-        $regValue = $destPath
-    }
-
-    New-Item -ItemType Directory -Path $fontDir -Force | Out-Null
-
-    if (Test-Path -LiteralPath $destPath) {
         Write-Host "[SKIP] Installed file exists: $($FontFile.Name)"
     }
-    else {
-        Write-Host "[INSTALL] $($FontFile.Name)"
-        Copy-Item -LiteralPath $FontFile.FullName -Destination $destPath -Force
-    }
 
-    New-Item -Path $regPath -Force | Out-Null
-    New-ItemProperty -Path $regPath -Name $valueName -Value $regValue -PropertyType String -Force | Out-Null
+    Set-FontRegistryValue -Target $t
+    return $t
+}
+
+function Confirm-FontRegistration {
+    # Re-check every installed font right before finishing. Some runs left font files in
+    # place but only one registry value, so Windows could not see most of the fonts.
+    param([Parameter(Mandatory=$true)][object[]]$Targets)
+
+    $fixed = 0
+    foreach ($t in $Targets) {
+        $current = (Get-Item -Path $t.RegPath).GetValue($t.ValueName, $null)
+        if ($current -ne $t.RegValue) {
+            Write-Host "[REPAIR] Re-registering: $($t.ValueName)"
+            Set-FontRegistryValue -Target $t
+            $fixed++
+        }
+    }
+    return $fixed
 }
 
 function Send-FontChangeBroadcast {
-    Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @"
+    Add-Type -Namespace Win32 -Name NativeMethods -ErrorAction SilentlyContinue -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError=true, CharSet=System.Runtime.InteropServices.CharSet.Auto)]
 public static extern System.IntPtr SendMessageTimeout(
     System.IntPtr hWnd,
@@ -265,7 +334,7 @@ Write-Host "Skip variable fonts : $SkipVariableFonts"
 Write-Host "Packages            : $($packages.Count)"
 Write-Host ''
 
-$totalProcessed = 0
+$installedTargets = @()
 foreach ($pkg in $packages) {
     Write-Host ''
     Write-Host "== $($pkg.Name) =="
@@ -279,18 +348,40 @@ foreach ($pkg in $packages) {
     Write-Host "[INFO] Selected font files: $($fontFiles.Count)"
 
     foreach ($font in $fontFiles) {
-        Install-FontFile -FontFile $font -Scope $InstallScope
-        $totalProcessed++
+        $installedTargets += Install-FontFile -FontFile $font -Scope $InstallScope
     }
 }
 
+Write-Host ''
+$repaired = Confirm-FontRegistration -Targets $installedTargets
+if ($repaired -gt 0) { Write-Host "[INFO] Re-registered $repaired font(s) that were missing from the registry." }
 Send-FontChangeBroadcast
 
-$settingsJson = Join-Path $PSScriptRoot 'Advanced_Font_Settings_Noto_CJK_TC_SC_JP.json'
-if (Test-Path -LiteralPath $settingsJson) {
-    Write-Host ''
-    Write-Host '[INFO] Advanced Font Settings import file:'
-    Write-Host "       $settingsJson"
+# Report which families Windows can actually see.
+try {
+    Add-Type -AssemblyName PresentationCore
+    $visible = @([Windows.Media.Fonts]::SystemFontFamilies | Where-Object { $_.Source -like '*CJK*' } | ForEach-Object { $_.Source })
+    Write-Host "[INFO] CJK font families visible to Windows: $($visible.Count)"
+    $visible | ForEach-Object { Write-Host "       $_" }
+    if ($visible.Count -lt $installedTargets.Count) {
+        Write-Warning 'Fewer families are visible than files installed. Sign out/in or reboot Windows, then check again.'
+    }
+}
+catch {
+    Write-Host '[INFO] Could not list visible font families; skipping that check.'
+}
+
+# Advanced Font Settings JSON files ship in the repo's settings folder.
+if ($PSScriptRoot) {
+    $settingsDir = Join-Path $PSScriptRoot 'settings'
+    if (Test-Path -LiteralPath $settingsDir) {
+        $jsonFiles = @(Get-ChildItem -LiteralPath $settingsDir -Filter '*.json' -File)
+        if ($jsonFiles.Count -gt 0) {
+            Write-Host ''
+            Write-Host '[INFO] Advanced Font Settings import files (pick the one for your screen):'
+            foreach ($j in $jsonFiles) { Write-Host "       $($j.FullName)" }
+        }
+    }
 }
 
 if (-not $KeepDownloads) {
@@ -301,9 +392,9 @@ if (-not $KeepDownloads) {
 
 Write-Host ''
 Write-Host 'Done.'
-Write-Host "Processed font files: $totalProcessed"
+Write-Host "Processed font files: $($installedTargets.Count)"
 Write-Host 'Recommended next steps:'
 Write-Host '1. Restart Chrome / Edge.'
-Write-Host '2. Open Advanced Font Settings extension.'
-Write-Host '3. Import Advanced_Font_Settings_Noto_CJK_TC_SC_JP.json.'
+Write-Host '2. Open the Advanced Font Settings extension.'
+Write-Host '3. Import the matching JSON from the settings folder (2K or 4K).'
 Write-Host '4. If font names do not appear immediately, sign out/in or reboot Windows.'
